@@ -1,6 +1,10 @@
-"""ops/admin CLI（console_scripts `hive`）。
+"""`hive` CLI（console_scripts `hive`）。
 
-サブコマンド:
+実行の記録（SQLite だけで動く。MCP・チーム名・初期化は不要）:
+  - hive run [--check <名前>] [--timeout <秒>] [--json] -- <コマンド...>
+  - hive why [--json] <パス>
+
+ops/admin のサブコマンド:
   - hive admin set-trust <team> <name> <level> [--restamp]
   - hive admin reset-token <team> <name>
   - hive admin backup <path> / hive admin restore <path>
@@ -19,12 +23,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import shutil
+import sqlite3
 import sys
 import uuid
+from dataclasses import asdict
+from datetime import UTC, datetime
 from pathlib import Path
 
-from . import audit, config, db, messaging
+from . import audit, config, db, ledger, messaging, runner
 from . import memory as memory_mod  # レイアウト定数のみ参照（zvec は memory 側で遅延 import）
 from .logging import get_logger, setup_logging
 
@@ -352,10 +360,119 @@ def cmd_restore(a: argparse.Namespace) -> int:
     return 0
 
 
+# ---- 実行の記録（run / why）----------------------------------------------------------------------
+def cmd_run(args: argparse.Namespace) -> int:
+    """コマンドを実行して記録する。終了コードは必ずコマンドのものを返す（記録の失敗では変えない）。"""
+    command = args.command[1:] if args.command[:1] == ["--"] else args.command
+    if not command:
+        print("エラー: 実行するコマンドがありません（例: hive run -- pytest）", file=sys.stderr)
+        return 2
+    started_at = datetime.now(UTC).isoformat(timespec="microseconds")
+    problem, repo, before = None, None, None
+    try:
+        cwd = Path.cwd().resolve()
+        repo = ledger.find_repo(cwd)
+        before = ledger.snapshot(repo)
+    except Exception as exc:  # 記録の都合でコマンドを止めない
+        problem = exc
+
+    result = runner.run(command, echo=not args.json, timeout=args.timeout)
+
+    record, stored = None, None
+    if problem is None:
+        try:
+            record = ledger.build_record(
+                repo,
+                before,
+                command=command,
+                cwd=cwd,
+                started_at=started_at,
+                duration_ms=result.duration_ms,
+                exit_code=result.exit_code,
+                output=result.output,
+                check=args.check,
+            )
+            stored = ledger.save(repo, record)
+        except Exception as exc:  # 記録の都合で検査の結果を変えない
+            problem = exc
+    if problem is not None:
+        print(f"hive: 実行結果を記録できませんでした: {problem}", file=sys.stderr)
+    if args.json:
+        body = asdict(record) if record else {"exit_code": result.exit_code}
+        print(json.dumps({**body, "stored": stored}, ensure_ascii=True))
+    return result.exit_code
+
+
+_STATUS_LABEL = {
+    ledger.FAILING: "未解消（いまの内容のまま失敗しています）",
+    ledger.STALE: "要確認（失敗のあとに内容が変わり、同じコマンドでは確かめていません）",
+    ledger.RESOLVED: "解消済み（いまの内容で同じコマンドが通っています）",
+}
+
+
+def _print_finding(path: str, finding: ledger.Finding) -> None:
+    r = finding.last
+    when = datetime.fromisoformat(r.started_at).astimezone().strftime("%Y-%m-%d %H:%M")
+    where = " ".join(x for x in (r.branch, (r.commit or "")[:8]) if x)
+    command = shlex.join(r.command) + (f"（{r.cwd} で実行）" if r.cwd != "." else "")
+    print(f"\n■ {_STATUS_LABEL[finding.status]}")
+    print(f"  コマンド: {command}")
+    print(f"  最後の失敗: {when} 終了コード {r.exit_code} [{where or 'git なし'}]", end="")
+    print(f"、計 {finding.count} 回")
+    if finding.direct:
+        shown = [f for f in r.failures if f["path"] == path]
+    else:
+        print("  このファイルを変更した状態で、次の箇所が失敗しました:")
+        shown = r.failures
+    for f in shown[:10]:
+        line = f":{f['line']}" if f["line"] else ""
+        print(f"  - {f['path']}{line} {f['message']}".rstrip())
+    if len(shown) > 10:
+        print(f"  - ほか {len(shown) - 10} か所")
+    if not shown and r.output_tail:
+        for text in r.output_tail.splitlines()[-10:]:
+            print(f"  | {text}")
+
+
+def cmd_why(args: argparse.Namespace) -> int:
+    """ファイルに関わる過去の失敗と、それがいまも有効かを表示する。"""
+    repo = ledger.find_repo()
+    path = ledger.relative_path(repo, args.path)
+    findings = ledger.why(repo, path)
+    if args.json:
+        items = [
+            {"status": f.status, "direct": f.direct, "count": f.count, "last": asdict(f.last)}
+            for f in findings
+        ]
+        print(json.dumps({"path": path, "findings": items}, ensure_ascii=True))
+        return 0
+    if not findings:
+        print(f"{path} に関わる失敗の記録はありません。")
+        return 0
+    print(f"{path} に関わる失敗の記録: {len(findings)} 件")
+    for finding in findings:
+        _print_finding(path, finding)
+    return 0
+
+
 # ---- argparse ---------------------------------------------------------------------------------
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="hive", description="Subaco hive ops/admin CLI。")
+    p = argparse.ArgumentParser(
+        prog="hive", description="コマンドの実行結果を記録し、あとから引ける CLI。"
+    )
     sub = p.add_subparsers(dest="cmd", required=True)
+
+    run = sub.add_parser("run", help="コマンドを実行し、結果と失敗箇所を記録する。")
+    run.add_argument("--check", default=None, metavar="名前", help="検査の名前（任意）。")
+    run.add_argument("--timeout", type=float, default=None, metavar="秒", help="打ち切る秒数。")
+    run.add_argument("--json", action="store_true", help="出力を流さず、記録を JSON で返す。")
+    run.add_argument("command", nargs=argparse.REMAINDER, help="-- に続けて実行するコマンド。")
+    run.set_defaults(func=cmd_run)
+
+    why = sub.add_parser("why", help="ファイルに関わる過去の失敗と、いまも有効かを表示する。")
+    why.add_argument("path")
+    why.add_argument("--json", action="store_true", help="JSON で返す。")
+    why.set_defaults(func=cmd_why)
 
     admin = sub.add_parser("admin", help="管理操作（人間オペレータ用）。")
     asub = admin.add_subparsers(dest="admin_cmd", required=True)
@@ -405,7 +522,13 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         return int(args.func(args) or 0)
-    except (config.ConfigError, db.DbError, messaging.MessagingError) as exc:
+    except (
+        config.ConfigError,
+        db.DbError,
+        ledger.LedgerError,
+        messaging.MessagingError,
+        sqlite3.Error,
+    ) as exc:
         print(f"エラー: {exc}", file=sys.stderr)
         return 2
 
