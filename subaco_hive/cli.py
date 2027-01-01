@@ -361,6 +361,17 @@ def cmd_restore(a: argparse.Namespace) -> int:
 
 
 # ---- 実行の記録（run / why）----------------------------------------------------------------------
+def _seconds(text: str) -> float:
+    """正の有限な秒数だけを受け付ける（float は inf や nan も読めてしまう）。"""
+    try:
+        value = float(text)
+    except ValueError:
+        value = 0.0
+    if not 0 < value < float("inf"):
+        raise argparse.ArgumentTypeError(f"正の秒数を指定してください: {text}")
+    return value
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     """コマンドを実行して記録する。終了コードは必ずコマンドのものを返す（記録の失敗では変えない）。"""
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -464,7 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = sub.add_parser("run", help="コマンドを実行し、結果と失敗箇所を記録する。")
     run.add_argument("--check", default=None, metavar="名前", help="検査の名前（任意）。")
-    run.add_argument("--timeout", type=float, default=None, metavar="秒", help="打ち切る秒数。")
+    run.add_argument("--timeout", type=_seconds, default=None, metavar="秒", help="打ち切る秒数。")
     run.add_argument("--json", action="store_true", help="出力を流さず、記録を JSON で返す。")
     run.add_argument("command", nargs=argparse.REMAINDER, help="-- に続けて実行するコマンド。")
     run.set_defaults(func=cmd_run)

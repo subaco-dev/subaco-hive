@@ -381,6 +381,34 @@ def test_redact_keeps_paths_and_identifiers():
     assert "[REDACTED]" in ledger.redact("wJalrXUtnFEMI/K7MDENG/bPxRfiCYzz9Qk3LmZ81")
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Nix の置き場所のハッシュと、乱数の付いた一時フォルダ
+        (
+            "/nix/store/vhalcrqascmv8cahd68wdivan1kmyxdc-ruby-3.4.13/lib/ruby/a.rb",
+            "/nix/store/vhalcrqascmv8cahd68wdivan1kmyxdc-ruby-3.4.13/lib/ruby/a.rb",
+        ),
+        ("/tmp/work/app-BXtP/repo/lib/helper.rb", "/tmp/work/app-BXtP/repo/lib/helper.rb"),
+        # パスの中でも、乱数らしい区切りは伏せる
+        ("/home/me/wJalrXUtnFEMIK7MDENGbPxRfiCYzz9/a", "/home/me/[REDACTED]/a"),
+        # 「/」を含む秘密がパスに埋め込まれていても、切れ端を残さない
+        ("/home/me/wJalrXUtnFEMI/K7MDENG/bPxRfiCYzz9Qk3LmZ81/a", "/home/me/[REDACTED]/a"),
+        ("/tmp/x/ABCDEFG/aB3dE5fG7h/Zk/Jm9Np2Qr4St6Uv8/b.txt", "/tmp/x/[REDACTED]/b.txt"),
+        # 「/」で始まっても、よくある置き場所でなければ全体を伏せる
+        ("/wJalrXUtnFEMI/K7MDENG/bPxRfiCYzz9Qk3Lm", "[REDACTED]"),
+    ],
+)
+def test_redact_checks_absolute_paths_part_by_part(text, expected):
+    assert ledger.redact(text) == expected
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "0", "-1", "x"])
+def test_timeout_must_be_a_positive_number(repo, env, value):
+    p = hive(repo, env, "run", f"--timeout={value}", "--", "true")
+    assert p.returncode == 2 and "正の秒数" in p.stderr
+
+
 # ---- 失敗箇所の取り出し ------------------------------------------------------------------------
 @pytest.mark.parametrize(
     ("output", "expected"),
@@ -422,3 +450,87 @@ def test_extract_ignores_warnings_and_urls():
     text = "a.py:3: DeprecationWarning: old\nhttp://localhost:80: x\n12:30: note"
     found = [f for f in failures.extract(text) if not f.path.startswith(("http", "12"))]
     assert found == []
+
+
+def test_extract_adds_rspec_reasons():
+    text = """
+Failures:
+
+  1) Cart adds up
+     Failure/Error: expect(total).to eq 2
+
+       expected: 2
+            got: 1
+
+       (compared using ==)
+     # ./spec/cart_spec.rb:10:in 'block (2 levels) in <top (required)>'
+     # ./spec/support/quiet.rb:4:in 'block in <top (required)>'
+
+  2) Cart saves
+     Failure/Error:
+       store.save(
+         cart
+       )
+
+     NoMethodError:
+       undefined method 'save' for nil
+     # ./lib/cart.rb:7:in 'Cart#save'
+     # ./spec/cart_spec.rb:20:in 'block (2 levels) in <top (required)>'
+
+  3) Cart prints
+     Failure/Error: expect(text).to eq "a\\nb"
+
+       expected: "a\\nb"
+            got: "a"
+
+       Diff:
+       @@ -1,2 +1 @@
+        a
+       -b
+     # ./spec/cart_spec.rb:31:in 'block (2 levels) in <top (required)>'
+
+Failed examples:
+
+rspec ./spec/cart_spec.rb:9 # Cart adds up
+rspec ./spec/cart_spec.rb:19 # Cart saves
+rspec ./spec/cart_spec.rb:30 # Cart prints
+"""
+    found = {(f.path, f.line): f.message for f in failures.extract(text)}
+    assert found["./spec/cart_spec.rb", 10] == "expected: 2 got: 1"
+    assert found["./spec/cart_spec.rb", 9] == "Cart adds up - expected: 2 got: 1"
+    assert found["./lib/cart.rb", 7] == "NoMethodError: undefined method 'save' for nil"
+    assert found["./spec/cart_spec.rb", 19].endswith("undefined method 'save' for nil")
+    assert found["./spec/cart_spec.rb", 31] == 'expected: "a\\nb" got: "a"'
+    assert found["./spec/support/quiet.rb", 4].startswith("in ")
+
+
+def _rspec_block(number, title, reason, frame):
+    return (
+        f"  {number}) {title}\n     Failure/Error: x\n\n       {reason}\n     # {frame}:in 'y'\n\n"
+    )
+
+
+def test_extract_does_not_mix_reasons_of_same_titled_examples():
+    text = (
+        _rspec_block(1, "Shared works", "got: 1", "./spec/a_spec.rb:3")
+        + _rspec_block(2, "Shared works", "got: 2", "./spec/b_spec.rb:4")
+        + "rspec ./spec/a_spec.rb:2 # Shared works\nrspec ./spec/b_spec.rb:3 # Shared works\n"
+    )
+    assert [(f.path, f.line, f.message) for f in failures.extract(text)] == [
+        ("./spec/a_spec.rb", 3, "got: 1"),
+        ("./spec/b_spec.rb", 4, "got: 2"),
+        ("./spec/a_spec.rb", 2, "Shared works"),
+        ("./spec/b_spec.rb", 3, "Shared works"),
+    ]
+
+
+def test_extract_keeps_rspec_failures_about_warnings():
+    reason = 'expected "" to include "Warning: old"'
+    text = (
+        _rspec_block(1, "CLI warns", reason, "./spec/a_spec.rb:3")
+        + "rspec ./spec/a_spec.rb:2 # CLI warns\n"
+    )
+    assert [(f.line, f.message) for f in failures.extract(text)] == [
+        (3, reason),
+        (2, f"CLI warns - {reason}"),
+    ]

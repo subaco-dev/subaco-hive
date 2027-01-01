@@ -6,7 +6,7 @@
   - `File "path", line N`            … Python のトレースバック
   - `--> path:line:col`              … rustc / ruff(full)。内容は直前の見出し行から取る
   - `panicked at path:line:col:`     … Rust の panic。内容は次の行から取る
-  - `rspec ./path:line # 内容`       … RSpec の失敗一覧
+  - `rspec ./path:line # 内容`       … RSpec の失敗一覧。期待値との差や例外は上の詳細から補う
   - `FAILED path::test - 内容`       … pytest の要約（行番号なし）
 
 ここで返すパスは出力に書かれていたままの文字列で、実在の確認は呼出側が行う。
@@ -15,7 +15,8 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from collections import Counter
+from dataclasses import dataclass, replace
 
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 
@@ -30,6 +31,12 @@ _TSC_RE = re.compile(r"^(?P<path>[^\s(][^(]*)\((?P<line>\d+),\d+\):\s*(?P<msg>.*
 _COLON_RE = re.compile(
     r"^\s*(?:#\s+)?(?P<path>[^\s:][^:]*):(?P<line>\d+)(?::\d+)?(?::\s*(?P<msg>.*))?$"
 )
+
+# RSpec の詳細: `  1) 説明` → `Failure/Error: コード` → 空行 → 理由 → `# ./path:line:in ...`
+_RSPEC_HEAD_RE = re.compile(r"^\s+\d+\) (?P<title>.+)$")
+_RSPEC_ERROR_RE = re.compile(r"^\s+(?:\d+(?:\.\d+)+\) )?Failure/Error:")
+_RSPEC_FRAME_RE = re.compile(r"^\s+# \S[^:]*:\d+")
+_RSPEC_REASON_LINES = 6
 
 # 失敗ではない行（警告・補足）は拾わない。
 _NOISE_RE = re.compile(r"^(?:warning|note|info|hint)\b|\b\w*Warning:", re.IGNORECASE)
@@ -71,6 +78,46 @@ def _pytest_reason(lines: list[str], index: int) -> str:
     return reason
 
 
+def _rspec_reasons(lines: list[str]) -> tuple[dict[str, str], dict[int, str]]:
+    """RSpec の詳細から理由を取り出し、{説明: 理由} と {最初の呼び出し行の番号: 理由} を返す。
+
+    同じ説明の例が複数あるときは、どれの理由か決められないので {説明: 理由} に入れない。
+    """
+    titles = Counter(m["title"].strip() for m in map(_RSPEC_HEAD_RE.match, lines) if m)
+    by_title: dict[str, str] = {}
+    by_frame: dict[int, str] = {}
+    title = None
+    for start, line in enumerate(lines):
+        if m := _RSPEC_HEAD_RE.match(line):
+            title = m["title"].strip()
+        if not _RSPEC_ERROR_RE.match(line):
+            continue
+        i = start + 1
+        while i < len(lines) and lines[i].strip():  # 複数行にわたるコードを飛ばす
+            i += 1
+        reason: list[str] = []
+        while i < len(lines) and not _RSPEC_FRAME_RE.match(lines[i]):
+            text = lines[i].strip()
+            if text == "Diff:" or _RSPEC_HEAD_RE.match(lines[i]) or _RSPEC_ERROR_RE.match(lines[i]):
+                break
+            if text and not text.startswith("(compared using"):
+                reason.append(text)
+            i += 1
+        text = " ".join(reason[:_RSPEC_REASON_LINES])
+        if not text:
+            continue
+        if titles[title] == 1:
+            by_title.setdefault(title, text)
+        while i < len(lines) and not _RSPEC_FRAME_RE.match(lines[i]):  # Diff の続きを飛ばす
+            if _RSPEC_HEAD_RE.match(lines[i]) or _RSPEC_ERROR_RE.match(lines[i]):
+                break
+            i += 1
+        else:
+            if i < len(lines):
+                by_frame[i] = text
+    return by_title, by_frame
+
+
 def _is_frame(failure: Failure) -> bool:
     """失敗そのものではなく、そこへ至る呼び出しの途中を指す行か。"""
     return not failure.message or failure.message.startswith("in ")
@@ -102,12 +149,20 @@ def extract(output: str) -> list[Failure]:
     原因の書かれた箇所を先に、呼び出しの途中の行を後に並べる（それぞれの中は出現順）。
     """
     lines = strip_ansi(output).splitlines()
+    by_title, by_frame = _rspec_reasons(lines)
     found: dict[tuple[str, int | None], Failure] = {}
     for i in range(len(lines)):
         failure = _parse_line(lines, i)
-        if failure is None or _NOISE_RE.search(failure.message):
+        if failure is None:
+            continue
+        if i in by_frame:
+            failure = replace(failure, message=by_frame[i])
+        elif _RSPEC_RE.match(lines[i]):
+            if reason := by_title.get(failure.message):
+                failure = replace(failure, message=f"{failure.message} - {reason}")
+        elif _NOISE_RE.search(failure.message):  # RSpec の失敗と分かっている行には当てない
             continue
         key = (failure.path, failure.line)
-        if key not in found or (not found[key].message and failure.message):
+        if key not in found or (_is_frame(found[key]) and not _is_frame(failure)):
             found[key] = failure
     return sorted(found.values(), key=_is_frame)
