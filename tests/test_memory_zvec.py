@@ -314,8 +314,10 @@ def test_directory_snapshot_restores(tmp_path, backend):
         )
     src = Path(backend._path("hive_snapshot"))
     dst_root = tmp_path / "backup"
-    shutil.copytree(src, dst_root / "hive_snapshot")
+    # 開いたままだと、zvec が裏で行う圧縮がコピー中にファイルを消すことがある。
+    # `hive backup` も稼働中の実行を断るので、同じく閉じてからコピーする。
     backend.close()
+    shutil.copytree(src, dst_root / "hive_snapshot")
 
     restored = ZvecBackend(root=str(dst_root))
     try:
