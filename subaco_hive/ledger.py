@@ -149,17 +149,42 @@ _SECRET_FLAG_RE = re.compile(rf"(?i)^--?[\w-]*{_SECRET_NAME}$")
 _WORD_RE = re.compile(r"\d{1,8}|[a-z]+\d{0,3}|(?:[A-Z][a-z]+)+\d{0,3}|[A-Z]+\d{0,3}")
 
 
+# 絶対パスは区切りごとに調べる（一時フォルダの乱数が 1 つ混ざっても、残りは読めるようにする）。
+# base64 の秘密も「/」を含むので、よくある置き場所で始まるものだけをパスとみなす。
+_PATH_RE = re.compile(
+    r"/(?:nix|tmp|home|Users|private|var|usr|opt|etc|root|mnt|srv|workspaces?|Library|Applications)/"
+)
+# Nix の置き場所に付くハッシュは公開の値で、秘密ではない。
+_NIX_STORE_RE = re.compile(r"(?<=^/nix/store/)[0-9a-z]{32}(?=-)")
+
+
 def _wordlike(token: str) -> bool:
     return all(_WORD_RE.fullmatch(part) for part in re.split(r"[/_=+-]+", token) if part)
 
 
+def _entropy_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
+    """乱数らしいと判定された範囲のうち、実際に伏せる範囲を返す。"""
+    token = text[start:end]
+    if _wordlike(token):
+        return []
+    if not _PATH_RE.match(token):
+        return [(start, end)]
+    token = _NIX_STORE_RE.sub(lambda m: "x" * len(m[0]), token)
+    return [
+        (start + m.start(), start + m.end())
+        for m in re.finditer(r"[^/]+", token)
+        if not _wordlike(m[0]) and secrets.scan(m[0]).findings
+    ]
+
+
 def redact(text: str) -> str:
     """保存前に秘密らしい文字列を伏せる。パスと識別子は読めるまま残す。"""
-    spans = [
-        (f.start, f.end)
-        for f in secrets.scan(text).findings
-        if f.confidence == "high" or not _wordlike(text[f.start : f.end])
-    ]
+    spans: list[tuple[int, int]] = []
+    for f in secrets.scan(text).findings:
+        if f.confidence == "high":
+            spans.append((f.start, f.end))
+        else:
+            spans += _entropy_spans(text, f.start, f.end)
     for start, end in sorted(spans, reverse=True):
         text = text[:start] + secrets.REDACTION_MASK + text[end:]
     text = _URL_AUTH_RE.sub(rf"\1{secrets.REDACTION_MASK}\3", text)

@@ -381,6 +381,31 @@ def test_redact_keeps_paths_and_identifiers():
     assert "[REDACTED]" in ledger.redact("wJalrXUtnFEMI/K7MDENG/bPxRfiCYzz9Qk3LmZ81")
 
 
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        # Nix の置き場所のハッシュと、乱数の付いた一時フォルダ
+        (
+            "/nix/store/vhalcrqascmv8cahd68wdivan1kmyxdc-ruby-3.4.13/lib/ruby/a.rb",
+            "/nix/store/vhalcrqascmv8cahd68wdivan1kmyxdc-ruby-3.4.13/lib/ruby/a.rb",
+        ),
+        ("/tmp/work/app-BXtP/repo/lib/helper.rb", "/tmp/work/app-BXtP/repo/lib/helper.rb"),
+        # パスの中でも、乱数らしい区切りは伏せる
+        ("/home/me/wJalrXUtnFEMIK7MDENGbPxRfiCYzz9/a", "/home/me/[REDACTED]/a"),
+        # 「/」で始まっても、よくある置き場所でなければ全体を伏せる
+        ("/wJalrXUtnFEMI/K7MDENG/bPxRfiCYzz9Qk3Lm", "[REDACTED]"),
+    ],
+)
+def test_redact_checks_absolute_paths_part_by_part(text, expected):
+    assert ledger.redact(text) == expected
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "0", "-1", "x"])
+def test_timeout_must_be_a_positive_number(repo, env, value):
+    p = hive(repo, env, "run", f"--timeout={value}", "--", "true")
+    assert p.returncode == 2 and "正の秒数" in p.stderr
+
+
 # ---- 失敗箇所の取り出し ------------------------------------------------------------------------
 @pytest.mark.parametrize(
     ("output", "expected"),
@@ -422,3 +447,55 @@ def test_extract_ignores_warnings_and_urls():
     text = "a.py:3: DeprecationWarning: old\nhttp://localhost:80: x\n12:30: note"
     found = [f for f in failures.extract(text) if not f.path.startswith(("http", "12"))]
     assert found == []
+
+
+def test_extract_adds_rspec_reasons():
+    text = """
+Failures:
+
+  1) Cart adds up
+     Failure/Error: expect(total).to eq 2
+
+       expected: 2
+            got: 1
+
+       (compared using ==)
+     # ./spec/cart_spec.rb:10:in 'block (2 levels) in <top (required)>'
+     # ./spec/support/quiet.rb:4:in 'block in <top (required)>'
+
+  2) Cart saves
+     Failure/Error:
+       store.save(
+         cart
+       )
+
+     NoMethodError:
+       undefined method 'save' for nil
+     # ./lib/cart.rb:7:in 'Cart#save'
+     # ./spec/cart_spec.rb:20:in 'block (2 levels) in <top (required)>'
+
+  3) Cart prints
+     Failure/Error: expect(text).to eq "a\\nb"
+
+       expected: "a\\nb"
+            got: "a"
+
+       Diff:
+       @@ -1,2 +1 @@
+        a
+       -b
+     # ./spec/cart_spec.rb:31:in 'block (2 levels) in <top (required)>'
+
+Failed examples:
+
+rspec ./spec/cart_spec.rb:9 # Cart adds up
+rspec ./spec/cart_spec.rb:19 # Cart saves
+rspec ./spec/cart_spec.rb:30 # Cart prints
+"""
+    found = {(f.path, f.line): f.message for f in failures.extract(text)}
+    assert found["./spec/cart_spec.rb", 10] == "expected: 2 got: 1"
+    assert found["./spec/cart_spec.rb", 9] == "Cart adds up - expected: 2 got: 1"
+    assert found["./lib/cart.rb", 7] == "NoMethodError: undefined method 'save' for nil"
+    assert found["./spec/cart_spec.rb", 19].endswith("undefined method 'save' for nil")
+    assert found["./spec/cart_spec.rb", 31] == 'expected: "a\\nb" got: "a"'
+    assert found["./spec/support/quiet.rb", 4].startswith("in ")
