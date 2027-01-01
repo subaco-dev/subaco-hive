@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import re
+from collections import Counter
 from dataclasses import dataclass, replace
 
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
@@ -78,7 +79,11 @@ def _pytest_reason(lines: list[str], index: int) -> str:
 
 
 def _rspec_reasons(lines: list[str]) -> tuple[dict[str, str], dict[int, str]]:
-    """RSpec の詳細から理由を取り出し、{説明: 理由} と {最初の呼び出し行の番号: 理由} を返す。"""
+    """RSpec の詳細から理由を取り出し、{説明: 理由} と {最初の呼び出し行の番号: 理由} を返す。
+
+    同じ説明の例が複数あるときは、どれの理由か決められないので {説明: 理由} に入れない。
+    """
+    titles = Counter(m["title"].strip() for m in map(_RSPEC_HEAD_RE.match, lines) if m)
     by_title: dict[str, str] = {}
     by_frame: dict[int, str] = {}
     title = None
@@ -101,7 +106,7 @@ def _rspec_reasons(lines: list[str]) -> tuple[dict[str, str], dict[int, str]]:
         text = " ".join(reason[:_RSPEC_REASON_LINES])
         if not text:
             continue
-        if title is not None:
+        if titles[title] == 1:
             by_title.setdefault(title, text)
         while i < len(lines) and not _RSPEC_FRAME_RE.match(lines[i]):  # Diff の続きを飛ばす
             if _RSPEC_HEAD_RE.match(lines[i]) or _RSPEC_ERROR_RE.match(lines[i]):
@@ -148,15 +153,14 @@ def extract(output: str) -> list[Failure]:
     found: dict[tuple[str, int | None], Failure] = {}
     for i in range(len(lines)):
         failure = _parse_line(lines, i)
-        if failure is not None and i in by_frame:
+        if failure is None:
+            continue
+        if i in by_frame:
             failure = replace(failure, message=by_frame[i])
-        elif (
-            failure is not None
-            and lines[i].startswith("rspec ")
-            and (reason := by_title.get(failure.message))
-        ):
-            failure = replace(failure, message=f"{failure.message} - {reason}")
-        if failure is None or _NOISE_RE.search(failure.message):
+        elif _RSPEC_RE.match(lines[i]):
+            if reason := by_title.get(failure.message):
+                failure = replace(failure, message=f"{failure.message} - {reason}")
+        elif _NOISE_RE.search(failure.message):  # RSpec の失敗と分かっている行には当てない
             continue
         key = (failure.path, failure.line)
         if key not in found or (_is_frame(found[key]) and not _is_frame(failure)):

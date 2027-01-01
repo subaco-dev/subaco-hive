@@ -392,6 +392,9 @@ def test_redact_keeps_paths_and_identifiers():
         ("/tmp/work/app-BXtP/repo/lib/helper.rb", "/tmp/work/app-BXtP/repo/lib/helper.rb"),
         # パスの中でも、乱数らしい区切りは伏せる
         ("/home/me/wJalrXUtnFEMIK7MDENGbPxRfiCYzz9/a", "/home/me/[REDACTED]/a"),
+        # 「/」を含む秘密がパスに埋め込まれていても、切れ端を残さない
+        ("/home/me/wJalrXUtnFEMI/K7MDENG/bPxRfiCYzz9Qk3LmZ81/a", "/home/me/[REDACTED]/a"),
+        ("/tmp/x/ABCDEFG/aB3dE5fG7h/Zk/Jm9Np2Qr4St6Uv8/b.txt", "/tmp/x/[REDACTED]/b.txt"),
         # 「/」で始まっても、よくある置き場所でなければ全体を伏せる
         ("/wJalrXUtnFEMI/K7MDENG/bPxRfiCYzz9Qk3Lm", "[REDACTED]"),
     ],
@@ -499,3 +502,35 @@ rspec ./spec/cart_spec.rb:30 # Cart prints
     assert found["./spec/cart_spec.rb", 19].endswith("undefined method 'save' for nil")
     assert found["./spec/cart_spec.rb", 31] == 'expected: "a\\nb" got: "a"'
     assert found["./spec/support/quiet.rb", 4].startswith("in ")
+
+
+def _rspec_block(number, title, reason, frame):
+    return (
+        f"  {number}) {title}\n     Failure/Error: x\n\n       {reason}\n     # {frame}:in 'y'\n\n"
+    )
+
+
+def test_extract_does_not_mix_reasons_of_same_titled_examples():
+    text = (
+        _rspec_block(1, "Shared works", "got: 1", "./spec/a_spec.rb:3")
+        + _rspec_block(2, "Shared works", "got: 2", "./spec/b_spec.rb:4")
+        + "rspec ./spec/a_spec.rb:2 # Shared works\nrspec ./spec/b_spec.rb:3 # Shared works\n"
+    )
+    assert [(f.path, f.line, f.message) for f in failures.extract(text)] == [
+        ("./spec/a_spec.rb", 3, "got: 1"),
+        ("./spec/b_spec.rb", 4, "got: 2"),
+        ("./spec/a_spec.rb", 2, "Shared works"),
+        ("./spec/b_spec.rb", 3, "Shared works"),
+    ]
+
+
+def test_extract_keeps_rspec_failures_about_warnings():
+    reason = 'expected "" to include "Warning: old"'
+    text = (
+        _rspec_block(1, "CLI warns", reason, "./spec/a_spec.rb:3")
+        + "rspec ./spec/a_spec.rb:2 # CLI warns\n"
+    )
+    assert [(f.line, f.message) for f in failures.extract(text)] == [
+        (3, reason),
+        (2, f"CLI warns - {reason}"),
+    ]

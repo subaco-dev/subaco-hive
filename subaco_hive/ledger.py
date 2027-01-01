@@ -162,19 +162,51 @@ def _wordlike(token: str) -> bool:
     return all(_WORD_RE.fullmatch(part) for part in re.split(r"[/_=+-]+", token) if part)
 
 
+def _has_upper(part: str) -> bool:
+    return part != part.lower()
+
+
 def _entropy_spans(text: str, start: int, end: int) -> list[tuple[int, int]]:
-    """乱数らしいと判定された範囲のうち、実際に伏せる範囲を返す。"""
+    """乱数らしいと判定された範囲のうち、実際に伏せる範囲を返す。
+
+    絶対パスでは、単語でない区切りが続くところを 1 つの秘密かもしれないものとして調べ、
+    秘密らしければ、大文字を含む隣の区切り（切れ端かもしれない）も一緒に伏せる。
+    """
     token = text[start:end]
     if _wordlike(token):
         return []
     if not _PATH_RE.match(token):
         return [(start, end)]
     token = _NIX_STORE_RE.sub(lambda m: "x" * len(m[0]), token)
-    return [
-        (start + m.start(), start + m.end())
-        for m in re.finditer(r"[^/]+", token)
-        if not _wordlike(m[0]) and secrets.scan(m[0]).findings
-    ]
+    parts = [(m.start(), m.end(), m[0]) for m in re.finditer(r"[^/]+", token)]
+    spans = []
+    i = 1  # 先頭（/home など）は伏せない
+    while i < len(parts):
+        if _wordlike(parts[i][2]):
+            i += 1
+            continue
+        first = last = k = i
+        while k + 1 < len(parts):
+            k += 1
+            part = parts[k][2]
+            if not _wordlike(part):
+                last = k
+            elif len(part) > 2 and not _has_upper(part) and not part[-1].isdigit():
+                break
+        i = last + 1
+        wide_first, wide_last = first, last
+        while wide_first > 1 and _has_upper(parts[wide_first - 1][2]):
+            wide_first -= 1
+        while wide_last + 1 < len(parts) and _has_upper(parts[wide_last + 1][2]):
+            wide_last += 1
+        wide = (parts[wide_first][0], parts[wide_last][1])
+        # 乱数の部分が短いときは、隣を含めずに調べる（ふつうのフォルダ名まで伏せないため）。
+        core = (parts[first][0], parts[last][1])
+        probe = wide if core[1] - core[0] >= 16 else core
+        if secrets.scan(token[slice(*probe)]).findings:
+            spans.append((start + wide[0], start + wide[1]))
+            i = wide_last + 1
+    return spans
 
 
 def redact(text: str) -> str:
