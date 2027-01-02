@@ -1,7 +1,7 @@
 """`hive` CLI（console_scripts `hive`）。
 
 実行の記録（SQLite だけで動く。MCP・チーム名・初期化は不要）:
-  - hive run [--check <名前>] [--timeout <秒>] [--json] -- <コマンド...>
+  - hive run [--check <名前>] [--timeout <秒>] [--stdin] [--json] -- <コマンド...>
   - hive why [--json] <パス>
 
 ops/admin のサブコマンド:
@@ -387,7 +387,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     except Exception as exc:  # 記録の都合でコマンドを止めない
         problem = exc
 
-    result = runner.run(command, echo=not args.json, timeout=args.timeout)
+    result = runner.run(command, echo=not args.json, timeout=args.timeout, stdin=args.stdin)
 
     record, stored = None, None
     if problem is None:
@@ -476,6 +476,7 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="コマンドを実行し、結果と失敗箇所を記録する。")
     run.add_argument("--check", default=None, metavar="名前", help="検査の名前（任意）。")
     run.add_argument("--timeout", type=_seconds, default=None, metavar="秒", help="打ち切る秒数。")
+    run.add_argument("--stdin", action="store_true", help="標準入力をコマンドに渡す（既定は空）。")
     run.add_argument("--json", action="store_true", help="出力を流さず、記録を JSON で返す。")
     run.add_argument("command", nargs=argparse.REMAINDER, help="-- に続けて実行するコマンド。")
     run.set_defaults(func=cmd_run)

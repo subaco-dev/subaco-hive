@@ -72,8 +72,14 @@ def _signal_child(proc: subprocess.Popen, signum: int, own_group: bool) -> None:
         pass
 
 
-def run(argv: list[str], *, echo: bool = True, timeout: float | None = None) -> Result:
-    """argv を実行する。echo=True なら標準出力と標準エラーを区別したまま流す。"""
+def run(
+    argv: list[str], *, echo: bool = True, timeout: float | None = None, stdin: bool = False
+) -> Result:
+    """argv を実行する。echo=True なら標準出力と標準エラーを区別したまま流す。
+
+    標準入力は既定で空にする。エージェントのシェルなど、開いたまま何も届かない入力を
+    コマンドが読むと、いつまでも終わらないため。stdin=True のときだけ自分の入力を渡す。
+    """
     started = time.monotonic()
 
     def finish(code: int, output: str) -> Result:
@@ -84,6 +90,7 @@ def run(argv: list[str], *, echo: bool = True, timeout: float | None = None) -> 
     try:
         proc = subprocess.Popen(
             argv,
+            stdin=None if stdin else subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
