@@ -85,8 +85,20 @@ def ledgers(env):
 # ---- 実行の透過性 ------------------------------------------------------------------------------
 def test_run_passes_through_streams_stdin_and_exit_code(repo, env):
     code = "import sys; print(sys.stdin.read()); print('err', file=sys.stderr); sys.exit(7)"
-    p = hive(repo, env, "run", "--", PY, "-c", code, input="in")
+    p = hive(repo, env, "run", "--stdin", "--", PY, "-c", code, input="in")
     assert (p.returncode, p.stdout, p.stderr) == (7, "in\n", "err\n")
+
+
+def test_run_does_not_wait_for_open_stdin(repo, env):
+    """開いたまま何も届かない入力を、コマンドが読んでも止まらない。"""
+    read_end, write_end = os.pipe()
+    try:
+        code = "import sys; print(repr(sys.stdin.read()))"
+        p = hive(repo, env, "run", "--", PY, "-c", code, stdin=read_end, timeout=30)
+    finally:
+        os.close(read_end)
+        os.close(write_end)
+    assert (p.returncode, p.stdout) == (0, "''\n")
 
 
 def test_run_keeps_options_of_the_command(repo, env):
